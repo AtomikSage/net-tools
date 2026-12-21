@@ -94,7 +94,8 @@ dns_job = {"running": False, "results": [], "best": None, "log": [], "applied": 
 ports_job = {"running": False, "progress": 0, "total": 0, "done": 0, "results": [], "log": [], "error": ""}
 lan_job = {"running": False, "progress": 0, "total": 0, "done": 0, "devices": [], "log": [], "error": ""}
 quality_job = {"running": False, "host": "", "points": []}
-speed_job = {"running": False, "done": False, "got": 0, "total": 0, "elapsed": 0.0, "mbps": 0.0, "error": ""}
+speed_job = {"running": False, "done": False, "got": 0, "total": 0, "elapsed": 0.0,
+             "mbps": 0.0, "error": "", "mirror": ""}
 
 
 def hide_console():
@@ -450,25 +451,56 @@ def quality_loop(host):
 
 # ================= скорость сети =================
 
+SPEED_CHUNK = 50 * 1024 * 1024  # Cloudflare отдаёт максимум ~50 МБ за запрос
+SPEED_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) "
+                          "Chrome/126.0 Safari/537.36"}
+SPEED_FALLBACKS = (
+    ("Cachefly", "http://cachefly.cachefly.net/100mb.test", 100 * 1024 * 1024),
+    ("Selectel", "https://speedtest.selectel.ru/100MB", 100 * 1024 * 1024),
+)
+
+
 def speed_run(mb):
     speed_job.update(running=True, done=False, got=0, total=mb * 1024 * 1024,
-                     elapsed=0.0, mbps=0.0, error="")
-    url = f"https://speed.cloudflare.com/__down?bytes={mb * 1024 * 1024}"
-    t0 = time.time()
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "net-tools"})
+                     elapsed=0.0, mbps=0.0, error="", mirror="")
+    t_start = time.time()
+
+    def stream(url):
+        req = urllib.request.Request(url, headers=SPEED_UA)
         with urllib.request.urlopen(req, timeout=120) as r:
             while True:
                 chunk = r.read(65536)
                 if not chunk:
                     break
                 speed_job["got"] += len(chunk)
-                dt = time.time() - t0
+                dt = time.time() - t_start
                 if dt > 0.05:
                     speed_job["elapsed"] = round(dt, 1)
                     speed_job["mbps"] = round(speed_job["got"] * 8 / dt / 1_000_000, 1)
+
+    try:
+        remaining = mb * 1024 * 1024
+        while remaining > 0:
+            size = min(remaining, SPEED_CHUNK)
+            stream(f"https://speed.cloudflare.com/__down?bytes={size}")
+            remaining -= size
+        speed_job["mirror"] = "Cloudflare"
     except Exception as exc:
-        speed_job["error"] = str(exc)[:200]
+        # Cloudflare недоступен — пробуем запасные зеркала (по 100 МБ)
+        ok = False
+        for name, url, size in SPEED_FALLBACKS:
+            try:
+                speed_job["got"] = 0
+                speed_job["total"] = size
+                stream(url)
+                speed_job["mirror"] = name
+                ok = True
+                break
+            except Exception:
+                continue
+        if not ok:
+            speed_job["error"] = f"Все зеркала недоступны: {str(exc)[:150]}"
     speed_job["running"] = False
     speed_job["done"] = True
 
@@ -976,7 +1008,7 @@ async function speedPoll(){
       '<table><tr><th>Скачано</th><th>Время</th><th>Скорость</th></tr><tr>' +
       `<td>${(r.got/1048576).toFixed(1)} / ${(r.total/1048576).toFixed(0)} МБ</td><td>${r.elapsed} с</td>` +
       `<td class="good" style="font-size:18px;font-weight:700">${r.mbps} Мбит/с</td></tr></table>` +
-      (r.done && !r.error ? `<div class="pill">Итог: ${r.mbps} Мбит/с (download)</div>` : '') +
+      (r.done && !r.error ? `<div class="pill">Итог: ${r.mbps} Мбит/с (download${r.mirror ? ' · ' + r.mirror : ''})</div>` : '') +
       (r.error ? `<div class="err">${r.error}</div>` : '');
   }
   if(r.done){ clearInterval(spTimer); spTimer = null; document.getElementById('speed-go').disabled = false; }
@@ -1273,7 +1305,18 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     hide_console()
-    webbrowser.open(f"http://localhost:{PORT}")
+    server = None
+    port = PORT
+    for cand in range(PORT, PORT + 5):
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", cand), Handler)
+            port = cand
+            break
+        except OSError:
+            continue
+    if server is None:
+        raise SystemExit(f"Порты {PORT}-{PORT + 4} заняты - закройте лишние копии")
+    webbrowser.open(f"http://localhost:{port}")
 
     def watchdog():
         while True:
@@ -1282,7 +1325,7 @@ def main():
                 os._exit(0)
 
     threading.Thread(target=watchdog, daemon=True).start()
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    server.serve_forever()
 
 
 if __name__ == "__main__":
