@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 Net Tools — сетевой центр: DNS-тест, сканер портов, обнаружение устройств,
-Wi-Fi анализатор, Wake-on-LAN. Всё в одном окне: http://localhost:5015
+Wi-Fi анализатор, качество канала, скорость сети, SSL-сертификаты,
+IP/WHOIS, Wake-on-LAN. Всё в одном окне: http://localhost:5015
 Закрыли вкладку — утилита выключается сама (heartbeat, ~15 сек).
 """
 import ctypes
@@ -10,11 +11,14 @@ import json
 import os
 import re
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -89,6 +93,8 @@ OUI = {
 dns_job = {"running": False, "results": [], "best": None, "log": [], "applied": ""}
 ports_job = {"running": False, "progress": 0, "total": 0, "done": 0, "results": [], "log": [], "error": ""}
 lan_job = {"running": False, "progress": 0, "total": 0, "done": 0, "devices": [], "log": [], "error": ""}
+quality_job = {"running": False, "host": "", "points": []}
+speed_job = {"running": False, "done": False, "got": 0, "total": 0, "elapsed": 0.0, "mbps": 0.0, "error": ""}
 
 
 def hide_console():
@@ -432,6 +438,124 @@ def wol_wake(mac):
     return sent
 
 
+# ================= качество канала =================
+
+def quality_loop(host):
+    quality_job["points"] = []
+    while quality_job["running"] and len(quality_job["points"]) < 300:
+        quality_job["points"].append(ping_once(host))
+        time.sleep(1)
+    quality_job["running"] = False
+
+
+# ================= скорость сети =================
+
+def speed_run(mb):
+    speed_job.update(running=True, done=False, got=0, total=mb * 1024 * 1024,
+                     elapsed=0.0, mbps=0.0, error="")
+    url = f"https://speed.cloudflare.com/__down?bytes={mb * 1024 * 1024}"
+    t0 = time.time()
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "net-tools"})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                speed_job["got"] += len(chunk)
+                dt = time.time() - t0
+                if dt > 0.05:
+                    speed_job["elapsed"] = round(dt, 1)
+                    speed_job["mbps"] = round(speed_job["got"] * 8 / dt / 1_000_000, 1)
+    except Exception as exc:
+        speed_job["error"] = str(exc)[:200]
+    speed_job["running"] = False
+    speed_job["done"] = True
+
+
+# ================= SSL-сертификат =================
+
+def ssl_lookup(host, port=443):
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((host, port), timeout=10) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as ss:
+                cert = ss.getpeercert()
+                cipher = ss.cipher()
+                tls_ver = ss.version()
+    except ssl.SSLCertVerificationError as exc:
+        return None, f"Проблема с сертификатом: {exc}"
+    except Exception as exc:
+        return None, f"TLS-подключение не удалось: {exc}"
+    not_after = cert.get("notAfter", "")
+    days = None
+    try:
+        days = int((time.mktime(time.strptime(not_after, "%b %d %H:%M:%S %Y %Z")) - time.time()) / 86400)
+    except Exception:
+        pass
+    issuer = dict(x[0] for x in cert.get("issuer", []))
+    subject = dict(x[0] for x in cert.get("subject", []))
+    sans = [v for t, v in cert.get("subjectAltName", []) if t == "DNS"][:12]
+    return {"subject": subject.get("commonName", "?"),
+            "issuer": issuer.get("organizationName", "?"),
+            "issuer_cn": issuer.get("commonName", "?"),
+            "not_after": not_after, "days": days, "sans": sans,
+            "tls": tls_ver or "", "cipher": cipher[0] if cipher else ""}, None
+
+
+# ================= IP-инфо / WHOIS =================
+
+def http_json(url, timeout=10):
+    req = urllib.request.Request(url, headers={"User-Agent": "net-tools"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def ipinfo_lookup(ip):
+    url = f"https://ipinfo.io/{ip}/json" if ip else "https://ipinfo.io/json"
+    try:
+        d = http_json(url)
+    except Exception as exc:
+        return None, f"Не удалось получить данные: {exc}"
+    if d.get("bogon") or not d.get("ip"):
+        return None, "Приватный/серый адрес — геоданных нет"
+    return d, None
+
+
+def whois_lookup(query):
+    def ask(server, q, timeout=10):
+        with socket.create_connection((server, 43), timeout=timeout) as s:
+            s.sendall((q + "\r\n").encode())
+            data = b""
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+                if len(data) > 20000:
+                    break
+        return data.decode("utf-8", "replace")
+
+    try:
+        first = ask("whois.iana.org", query)
+        refer = ""
+        for line in first.splitlines():
+            if line.lower().startswith("refer:"):
+                refer = line.split(":", 1)[1].strip()
+                break
+        detailed = ask(refer, query) if refer else first
+    except OSError as exc:
+        return None, f"WHOIS не удался: {exc}"
+    keys = ("domain name", "registrar", "creation", "updated", "expir", "name server",
+            "orgname", "netname", "country", "descr", "status", "sponsoring", "netrange", "cidr")
+    keep = []
+    for line in detailed.splitlines():
+        if ":" in line and any(line.lower().startswith(k) for k in keys):
+            keep.append(line.strip())
+    text = "\n".join(dict.fromkeys(keep))[:3000]
+    return {"text": text if text else detailed[:2000]}, None
+
+
 # ================= HTML =================
 
 HTML = r"""<!DOCTYPE html>
@@ -496,6 +620,11 @@ HTML = r"""<!DOCTYPE html>
     <button data-t="ports" onclick="show('ports')">🔌 Сканер портов</button>
     <button data-t="lan" onclick="show('lan')">🖥 Кто в сети</button>
     <button data-t="wifi" onclick="show('wifi')">📶 Wi-Fi анализ</button>
+    <button data-t="quality" onclick="show('quality')">📈 Качество канала</button>
+    <button data-t="speed" onclick="show('speed')">🚀 Скорость сети</button>
+    <div class="sep">Информация</div>
+    <button data-t="ssl" onclick="show('ssl')">🔒 SSL-сертификат</button>
+    <button data-t="ipinfo" onclick="show('ipinfo')">🌍 IP / WHOIS</button>
     <div class="sep">Управление</div>
     <button data-t="wol" onclick="show('wol')">⏰ Wake-on-LAN</button>
   </div>
@@ -562,6 +691,64 @@ HTML = r"""<!DOCTYPE html>
   <button class="go" onclick="wifiScan()">Сканировать эфир</button>
   <div class="err" id="wifi-err"></div>
   <div id="wifi-out"></div>
+</div>
+</section>
+
+<!-- ================= QUALITY ================= -->
+<section id="quality">
+<div class="card">
+  <h1>Качество канала</h1>
+  <div class="sub">Непрерывный ping: задержка, потери и джиттер в реальном времени.</div>
+  <label>Хост</label>
+  <input type="text" id="quality-host" value="1.1.1.1">
+  <button class="go" id="quality-go" onclick="qualityStart()">Старт</button>
+  <button class="ghost" onclick="qualityStop()">Стоп</button>
+  <div class="err" id="quality-err"></div>
+  <div id="quality-stats"></div>
+  <canvas id="quality-chart" width="880" height="180" style="width:100%;margin-top:14px;background:#010409;border:1px solid #30363d;border-radius:8px"></canvas>
+</div>
+</section>
+
+<!-- ================= SPEED ================= -->
+<section id="speed">
+<div class="card">
+  <h1>Скорость сети</h1>
+  <div class="sub">Замер download-скорости через ближайший узел Cloudflare.</div>
+  <label>Размер теста (МБ)</label>
+  <input type="text" id="speed-mb" value="25">
+  <button class="go" id="speed-go" onclick="speedStart()">Измерить</button>
+  <div class="err" id="speed-err"></div>
+  <div class="bar" id="speed-bar" style="display:block"><div id="speed-barfill"></div></div>
+  <div id="speed-out"></div>
+</div>
+</section>
+
+<!-- ================= SSL ================= -->
+<section id="ssl">
+<div class="card">
+  <h1>SSL-сертификат</h1>
+  <div class="sub">Издатель, срок действия, SAN, версия TLS — любой хост:порт.</div>
+  <div class="row2">
+    <div><label>Хост</label><input type="text" id="ssl-host" value="github.com"></div>
+    <div><label>Порт</label><input type="text" id="ssl-port" value="443"></div>
+  </div>
+  <button class="go" onclick="sslCheck()">Проверить</button>
+  <div class="err" id="ssl-err"></div>
+  <div id="ssl-out"></div>
+</div>
+</section>
+
+<!-- ================= IPINFO ================= -->
+<section id="ipinfo">
+<div class="card">
+  <h1>IP / WHOIS</h1>
+  <div class="sub">Геолокация и провайдер по IP, WHOIS домена или адреса. Пустое поле — ваш внешний IP.</div>
+  <label>IP или домен</label>
+  <input type="text" id="ipinfo-q" placeholder="8.8.8.8 или example.com">
+  <button class="go" onclick="ipInfo()">IP-инфо</button>
+  <button class="ghost" onclick="whoisLookup()">WHOIS</button>
+  <div class="err" id="ipinfo-err"></div>
+  <div id="ipinfo-out"></div>
 </div>
 </section>
 
@@ -715,6 +902,128 @@ async function wifiScan(){
   document.getElementById('wifi-out').innerHTML = h + '</table>';
 }
 
+/* ---------- QUALITY ---------- */
+let qTimer = null;
+async function qualityStart(){
+  const host = document.getElementById('quality-host').value.trim() || '1.1.1.1';
+  const r = await fetch('/api/quality/start', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({host})});
+  const j = await r.json();
+  if(j.error){ document.getElementById('quality-err').textContent = j.error; return; }
+  document.getElementById('quality-err').textContent = '';
+  clearInterval(qTimer); qTimer = setInterval(qualityPoll, 1000); qualityPoll();
+}
+async function qualityStop(){
+  await fetch('/api/quality/stop', {method:'POST'});
+  clearInterval(qTimer); qTimer = null; qualityPoll();
+}
+async function qualityPoll(){
+  const r = await (await fetch('/api/quality/status')).json();
+  const pts = r.points || [];
+  const got = pts.filter(x => x !== null);
+  const loss = pts.length ? Math.round((pts.length - got.length) * 100 / pts.length) : 0;
+  let avg = 0, jit = 0, mn = 0, mx = 0;
+  if(got.length){
+    avg = Math.round(got.reduce((a,b)=>a+b,0)/got.length);
+    mn = Math.min(...got); mx = Math.max(...got);
+    if(got.length > 1){ let s = 0; for(let i=1;i<got.length;i++) s += Math.abs(got[i]-got[i-1]); jit = Math.round(s/(got.length-1)); }
+  }
+  const verdict = pts.length < 4 ? 'собираю данные…' :
+    (loss === 0 && jit < 5 ? 'отлично для игр и звонков' : (loss < 5 && jit < 30 ? 'нормально для работы' : 'плохо — возможны лаги'));
+  document.getElementById('quality-stats').innerHTML = pts.length ?
+    '<table><tr><th>Пакетов</th><th>Потери</th><th>Мин</th><th>Ср</th><th>Макс</th><th>Джиттер</th><th>Оценка</th></tr>' +
+    `<tr><td>${pts.length}</td><td class="${loss?'bad':'good'}">${loss}%</td><td>${mn} мс</td><td>${avg} мс</td>` +
+    `<td>${mx} мс</td><td>${jit} мс</td><td>${verdict}</td></tr></table>` : '';
+  const cv = document.getElementById('quality-chart');
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  if(got.length > 1){
+    const maxv = Math.max(...got, 10) * 1.2;
+    const step = cv.width / Math.max(pts.length - 1, 1);
+    ctx.strokeStyle = '#388bfd'; ctx.lineWidth = 2; ctx.beginPath();
+    let started = false;
+    pts.forEach((v, i) => {
+      if(v === null){ started = false; return; }
+      const x = i * step, y = cv.height - (v / maxv) * (cv.height - 20) - 10;
+      if(!started){ ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, y); }
+    });
+    ctx.stroke();
+    ctx.fillStyle = '#f85149';
+    pts.forEach((v, i) => { if(v === null){ ctx.fillRect(i * step - 1, cv.height - 12, 3, 12); } });
+  }
+  if(!r.running && qTimer){ clearInterval(qTimer); qTimer = null; }
+}
+
+/* ---------- SPEED ---------- */
+let spTimer = null;
+async function speedStart(){
+  const mb = parseInt(document.getElementById('speed-mb').value) || 25;
+  const r = await fetch('/api/speed/start', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({mb})});
+  const j = await r.json();
+  if(j.error){ document.getElementById('speed-err').textContent = j.error; return; }
+  document.getElementById('speed-err').textContent = '';
+  document.getElementById('speed-out').innerHTML = '';
+  document.getElementById('speed-go').disabled = true;
+  clearInterval(spTimer); spTimer = setInterval(speedPoll, 500); speedPoll();
+}
+async function speedPoll(){
+  const r = await (await fetch('/api/speed/status')).json();
+  const pct = r.total ? Math.min(100, Math.round(r.got * 100 / r.total)) : 0;
+  document.getElementById('speed-barfill').style.width = pct + '%';
+  if(r.got > 0 || r.done){
+    document.getElementById('speed-out').innerHTML =
+      '<table><tr><th>Скачано</th><th>Время</th><th>Скорость</th></tr><tr>' +
+      `<td>${(r.got/1048576).toFixed(1)} / ${(r.total/1048576).toFixed(0)} МБ</td><td>${r.elapsed} с</td>` +
+      `<td class="good" style="font-size:18px;font-weight:700">${r.mbps} Мбит/с</td></tr></table>` +
+      (r.done && !r.error ? `<div class="pill">Итог: ${r.mbps} Мбит/с (download)</div>` : '') +
+      (r.error ? `<div class="err">${r.error}</div>` : '');
+  }
+  if(r.done){ clearInterval(spTimer); spTimer = null; document.getElementById('speed-go').disabled = false; }
+}
+
+/* ---------- SSL ---------- */
+async function sslCheck(){
+  const host = document.getElementById('ssl-host').value.trim();
+  const port = parseInt(document.getElementById('ssl-port').value) || 443;
+  document.getElementById('ssl-err').textContent = '';
+  document.getElementById('ssl-out').innerHTML = '<div class="empty">Проверяю…</div>';
+  const r = await (await fetch(`/api/ssl?host=${encodeURIComponent(host)}&port=${port}`)).json();
+  if(r.error){ document.getElementById('ssl-err').textContent = r.error; document.getElementById('ssl-out').innerHTML = ''; return; }
+  const dcls = r.days === null ? '' : (r.days <= 0 ? 'bad' : (r.days <= 30 ? 'mid' : 'good'));
+  document.getElementById('ssl-out').innerHTML =
+    '<table><tr><th>Поле</th><th>Значение</th></tr>' +
+    `<tr><td>Субъект</td><td>${r.subject}</td></tr>` +
+    `<tr><td>Издатель</td><td>${r.issuer} (${r.issuer_cn})</td></tr>` +
+    `<tr><td>Действует до</td><td class="${dcls}">${r.not_after}${r.days !== null ? ' (' + r.days + ' дн.)' : ''}</td></tr>` +
+    `<tr><td>TLS</td><td>${r.tls} · ${r.cipher}</td></tr></table>` +
+    (r.sans && r.sans.length ? '<label style="margin-top:12px">SAN</label><div>' + r.sans.map(s => `<span class="pill">${s}</span>`).join('') + '</div>' : '') +
+    (r.days !== null && r.days <= 30 ? `<div class="err">⚠ Сертификат истекает через ${r.days} дн.!</div>` : '');
+}
+
+/* ---------- IPINFO / WHOIS ---------- */
+async function ipInfo(){
+  const q = document.getElementById('ipinfo-q').value.trim();
+  document.getElementById('ipinfo-err').textContent = '';
+  document.getElementById('ipinfo-out').innerHTML = '<div class="empty">Запрашиваю…</div>';
+  const r = await (await fetch(`/api/ipinfo?ip=${encodeURIComponent(q)}`)).json();
+  if(r.error){ document.getElementById('ipinfo-err').textContent = r.error; document.getElementById('ipinfo-out').innerHTML = ''; return; }
+  const fields = [['ip','IP'],['hostname','Хостнейм'],['org','Провайдер'],['city','Город'],
+                  ['region','Регион'],['country','Страна'],['loc','Координаты'],['timezone','Часовой пояс']];
+  document.getElementById('ipinfo-out').innerHTML = '<table><tr><th>Поле</th><th>Значение</th></tr>' +
+    fields.filter(([k]) => r[k]).map(([k, label]) => `<tr><td>${label}</td><td>${r[k]}</td></tr>`).join('') + '</table>';
+}
+async function whoisLookup(){
+  const q = document.getElementById('ipinfo-q').value.trim();
+  if(!q){ document.getElementById('ipinfo-err').textContent = 'Введите домен или IP'; return; }
+  document.getElementById('ipinfo-err').textContent = '';
+  document.getElementById('ipinfo-out').innerHTML = '<div class="empty">Запрашиваю WHOIS…</div>';
+  const r = await (await fetch(`/api/whois?q=${encodeURIComponent(q)}`)).json();
+  if(r.error){ document.getElementById('ipinfo-err').textContent = r.error; document.getElementById('ipinfo-out').innerHTML = ''; return; }
+  document.getElementById('ipinfo-out').innerHTML =
+    `<div class="log" style="max-height:300px">${r.text.replace(/</g,'&lt;')}</div>`;
+}
+
 /* ---------- WOL ---------- */
 async function wolList(){
   const r = await (await fetch('/api/wol/list')).json();
@@ -806,6 +1115,34 @@ class Handler(BaseHTTPRequestHandler):
                        [("Content-Disposition", 'attachment; filename="scan.csv"')])
         elif path == "/api/lan/status":
             self._json(lan_job)
+        elif path == "/api/quality/status":
+            self._json(quality_job)
+        elif path == "/api/speed/status":
+            self._json(speed_job)
+        elif path == "/api/ssl":
+            qs = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+            host = qs.get("host", [""])[0].strip()
+            try:
+                port = max(1, min(int(qs.get("port", ["443"])[0] or 443), 65535))
+            except ValueError:
+                port = 443
+            if not host:
+                self._json({"error": "Укажите хост"})
+            else:
+                data, err = ssl_lookup(host, port)
+                self._json({"error": err} if err else data)
+        elif path == "/api/ipinfo":
+            qs = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+            data, err = ipinfo_lookup(qs.get("ip", [""])[0].strip())
+            self._json({"error": err} if err else data)
+        elif path == "/api/whois":
+            qs = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+            q = qs.get("q", [""])[0].strip()
+            if not q:
+                self._json({"error": "Введите домен или IP"})
+            else:
+                data, err = whois_lookup(q)
+                self._json({"error": err} if err else data)
         elif path == "/api/wifi/scan":
             data, err = wifi_scan()
             if err:
@@ -856,6 +1193,31 @@ class Handler(BaseHTTPRequestHandler):
                 return
             cidr = req.get("cidr", "").strip() or my_network()
             threading.Thread(target=lan_run, args=(cidr,), daemon=True).start()
+            self._json({"ok": True})
+
+        elif path == "/api/quality/start":
+            if quality_job["running"]:
+                self._json({"error": "Замер уже идёт"})
+                return
+            host = req.get("host", "").strip() or "1.1.1.1"
+            quality_job["host"] = host
+            quality_job["running"] = True
+            threading.Thread(target=quality_loop, args=(host,), daemon=True).start()
+            self._json({"ok": True})
+
+        elif path == "/api/quality/stop":
+            quality_job["running"] = False
+            self._json({"ok": True})
+
+        elif path == "/api/speed/start":
+            if speed_job["running"]:
+                self._json({"error": "Замер уже идёт"})
+                return
+            try:
+                mb = max(5, min(int(req.get("mb", 25)), 200))
+            except (TypeError, ValueError):
+                mb = 25
+            threading.Thread(target=speed_run, args=(mb,), daemon=True).start()
             self._json({"ok": True})
 
         elif path == "/api/wol/add":

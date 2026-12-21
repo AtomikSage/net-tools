@@ -7,6 +7,10 @@ All network utilities in one window with a side menu. Web interface on localhost
 - **Port scanner** — host/subnet scanning, presets, CSV export;
 - **Who is on the network** — devices in the subnet: IP, hostname, MAC, vendor, ping;
 - **Wi-Fi analysis** — nearby networks, signal strength, 2.4 GHz channel load;
+- **Connection quality** — continuous ping with a live chart: loss, jitter, verdict for gaming/calls;
+- **Speed test** — download speed via Cloudflare edge with a progress bar;
+- **SSL certificate** — issuer, expiry with days-left warning, SAN, TLS version for any host:port;
+- **IP / WHOIS** — IP geolocation and provider, WHOIS for domains and addresses;
 - **Wake-on-LAN** — device list, wake-up, availability check.
 
 **Auto-shutdown**: close the tab — the process terminates itself after ~15 seconds.
@@ -27,6 +31,10 @@ Standalone versions of each tool: [network-tester](https://github.com/AtomikSage
 - **Сканер портов** — хост/подсеть, пресеты, экспорт CSV;
 - **Кто в сети** — устройства в подсети: IP, имя, MAC, производитель, пинг;
 - **Wi-Fi анализ** — сети вокруг, сигнал, загруженность каналов 2.4 ГГц;
+- **Качество канала** — непрерывный ping с живым графиком: потери, джиттер, оценка для игр/звонков;
+- **Скорость сети** — download-замер через Cloudflare с прогресс-баром;
+- **SSL-сертификат** — издатель, срок действия с предупреждением, SAN, версия TLS;
+- **IP / WHOIS** — геолокация и провайдер по IP, WHOIS доменов и адресов;
 - **Wake-on-LAN** — список устройств, пробуждение, проверка доступности.
 
 **Автовыключение**: закрыли вкладку — процесс сам завершается через ~15 секунд.
